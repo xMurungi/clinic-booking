@@ -74,7 +74,7 @@ jobs:
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --name "$AZURE_VM_NAME" \
             --command-id RunShellScript \
-            --scripts "while ! command -v az >/dev/null 2>&1 || [ ! -x /usr/local/sbin/deploy-clinic-booking ]; do sleep 10; done; /usr/local/sbin/deploy-clinic-booking '$IMAGE_REF'" \
+            --scripts "while ! command -v az >/dev/null 2>&1 || [ ! -x /usr/local/sbin/deploy-clinic-booking ]; do sleep 10; done; sed -i 's#prom/prometheus:v3.13.6#prom/prometheus:v3.13.6-distroless#' /opt/clinic-booking/compose.yaml && /usr/local/sbin/deploy-clinic-booking '$IMAGE_REF'" \
             --query "value[0].message" \
             --output tsv
 
