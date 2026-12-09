@@ -1,0 +1,84 @@
+name: Azure CI/CD
+
+on:
+  pull_request:
+    branches: [main, main-azure]
+  push:
+    branches: [main, main-azure]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-deploy-main
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./... -race
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
+      AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+      AZURE_VM_PUBLIC_IP: ${{ vars.AZURE_VM_PUBLIC_IP }}
+      IMAGE_REF: ${{ vars.AZURE_ACR_NAME }}.azurecr.io/clinic-booking:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign in to Azure Container Registry
+        run: |
+          for attempt in {1..12}; do
+            if az acr login --name "$AZURE_ACR_NAME"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 12 ]; then
+              exit 1
+            fi
+            sleep 10
+          done
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and publish immutable image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE_REF }}
+
+      - name: Deploy image to the VM
+        run: |
+          az vm run-command invoke \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$AZURE_VM_NAME" \
+            --command-id RunShellScript \
+            --scripts "while ! command -v az >/dev/null 2>&1 || [ ! -x /usr/local/sbin/deploy-clinic-booking ]; do sleep 10; done; /usr/local/sbin/deploy-clinic-booking '$IMAGE_REF'" \
+            --query "value[0].message" \
+            --output tsv
+
+      - name: Verify public health endpoint
+        run: >-
+          curl --fail --show-error --retry 12 --retry-delay 5 --retry-connrefused
+          "http://${AZURE_VM_PUBLIC_IP}/healthz"

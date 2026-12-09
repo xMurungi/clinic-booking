@@ -157,15 +157,16 @@ migrations/         SQL schema + seed (embedded into the binary)
 
 ## Run it locally
 
-You need Go 1.23+ and Docker.
+You need Docker Compose to run the app. Go 1.25.11 is needed to run the tests locally.
 
 ```bash
-docker compose up -d --wait
-export DATABASE_URL='postgres://clinic-booking:clinic-booking@localhost:5432/clinic-booking?sslmode=disable'
-go run ./cmd/api
+docker compose up -d --build --wait
+curl --fail http://localhost:8080/healthz
 ```
 
-Migrations and seed data run automatically on startup. The server listens on `:8080` (or `PORT` / `HTTP_ADDR` if set).
+Compose starts Postgres and the API. Migrations and seed data run automatically on API startup. The API is available on `localhost:8080`; Postgres is available on `localhost:5432`. Both ports are bound to localhost. To stop the services, run `docker compose down` (the database volume is retained).
+
+To run the API directly with Go instead, start only Postgres with `docker compose up -d postgres`, then set `DATABASE_URL` to `postgres://clinic-booking:clinic-booking@localhost:5432/clinic-booking?sslmode=disable` and run `go run ./cmd/api`. The server listens on `HTTP_ADDR` if set, otherwise `PORT`, otherwise `:8080`.
 
 ### Tests
 

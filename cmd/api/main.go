@@ -17,13 +17,14 @@ import (
 	_ "github.com/golang-migrate/migrate/v4/database/pgx/v5"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/xMurungi/clinic-booking/web"
 	"github.com/xMurungi/clinic-booking/internal/booking"
 	"github.com/xMurungi/clinic-booking/internal/config"
 	"github.com/xMurungi/clinic-booking/internal/handlers"
 	"github.com/xMurungi/clinic-booking/internal/httpx"
+	"github.com/xMurungi/clinic-booking/internal/metrics"
 	"github.com/xMurungi/clinic-booking/internal/store"
 	"github.com/xMurungi/clinic-booking/migrations"
+	"github.com/xMurungi/clinic-booking/web"
 )
 
 func Healthz(w http.ResponseWriter, r *http.Request) {
@@ -55,10 +56,6 @@ func run() error {
 	}
 	defer pool.Close()
 
-	// if err := pool.Ping(ctx); err != nil {
-	// 	return fmt.Errorf("ping db: %w", err)
-	// }
-
 	if err := waitForDB(ctx, pool, 30*time.Second); err != nil {
 		return fmt.Errorf("ping db: %w", err)
 	}
@@ -66,11 +63,6 @@ func run() error {
 	if err := runMigrations(cfg.DatabaseUrl); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
 
 	loc, err := time.LoadLocation("Africa/Nairobi")
 	if err != nil {
@@ -80,9 +72,11 @@ func run() error {
 	st := store.New(pool)
 	svc := booking.NewService(st, loc, time.Now, time.Hour) // 1h lead time
 	api := handlers.New(svc, loc)
+	appMetrics := metrics.New()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", Healthz)
+	mux.Handle("GET /metrics", appMetrics.Handler())
 	mux.HandleFunc("GET /doctors/{id}/availability", api.Availability)
 	mux.HandleFunc("POST /appointments", api.Book)
 	mux.HandleFunc("PATCH /appointments/{id}/cancel", api.Cancel)
@@ -95,8 +89,10 @@ func run() error {
 	mux.Handle("GET /app.js", ui)
 
 	srv := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           httpx.Chain(mux, httpx.RequestID, httpx.Logging, httpx.Recover),
+		Addr: cfg.HTTPAddr,
+		Handler: appMetrics.Instrument(
+			httpx.Chain(mux, httpx.RequestID, httpx.Logging, httpx.Recover),
+		),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

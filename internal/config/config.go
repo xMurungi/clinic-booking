@@ -1,7 +1,6 @@
 package config
 
 import (
-	// "fmt"
 	"fmt"
 	"os"
 	"time"
@@ -14,8 +13,17 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	addr := os.Getenv("HTTP_ADDR")
+	if addr == "" {
+		if port := os.Getenv("PORT"); port != "" {
+			addr = ":" + port
+		} else {
+			addr = ":8080"
+		}
+	}
+
 	cfg := Config{
-		HTTPAddr:        getenv("HTTP_ADDR", ":8080"),
+		HTTPAddr:        addr,
 		DatabaseUrl:     os.Getenv("DATABASE_URL"),
 		ShutDownTimeout: 10 * time.Second,
 	}
@@ -24,22 +32,5 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
 	}
 
-	addr := os.Getenv("HTTP_ADDR")
-	if addr == "" {
-		if p := os.Getenv("PORT"); p != "" {
-			addr = ":" + p
-		} else {
-			addr = ":8080"
-		}
-	}
-	// then: HTTPAddr: addr,
-
 	return cfg, nil
-}
-
-func getenv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }

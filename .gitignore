@@ -1,0 +1,8 @@
+.DS_Store
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+credential.json
+.ai-session-log.md

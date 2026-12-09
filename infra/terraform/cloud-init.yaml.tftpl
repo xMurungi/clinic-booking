@@ -1,0 +1,215 @@
+#cloud-config
+package_update: true
+packages:
+  - nginx
+  - docker.io
+  - docker-compose-v2
+  - openssl
+  - ca-certificates
+  - curl
+  - gnupg
+
+bootcmd:
+  - mkdir -p /opt/clinic-booking
+  - mkdir -p /opt/clinic-booking/monitoring
+
+write_files:
+  - path: /etc/nginx/sites-available/default
+    owner: root:root
+    permissions: "0644"
+    content: |
+      server {
+        listen 80 default_server;
+        server_name _;
+
+        # Metrics are for internal scraping and must not be exposed via public HTTP.
+        location = /metrics {
+          return 404;
+        }
+
+        location = /healthz {
+          proxy_pass http://127.0.0.1:8081/healthz;
+        }
+
+        # Keep the Task 3 landing page available until the first app deployment.
+        location = / {
+          proxy_pass http://127.0.0.1:8081;
+          proxy_intercept_errors on;
+          error_page 502 503 504 = /landing.html;
+        }
+
+        location = /landing.html {
+          root /var/www/html;
+        }
+
+        location / {
+          proxy_pass http://127.0.0.1:8081;
+          proxy_http_version 1.1;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+        }
+      }
+
+  - path: /var/www/html/landing.html
+    owner: root:root
+    permissions: "0644"
+    content: |
+      <!doctype html>
+      <html lang="en">
+        <head><meta charset="utf-8"><title>Clinic Booking</title></head>
+        <body>
+          <h1>Clinic Booking</h1>
+          <p>Azure VM provisioned with Terraform and cloud-init.</p>
+        </body>
+      </html>
+
+  - path: /opt/clinic-booking/monitoring/prometheus.yml
+    owner: root:root
+    permissions: "0644"
+    content: ${jsonencode(prometheus_config)}
+
+  - path: /opt/clinic-booking/monitoring/alert_rules.yml
+    owner: root:root
+    permissions: "0644"
+    content: ${jsonencode(alert_rules)}
+
+  - path: /opt/clinic-booking/monitoring/grafana-datasource.yml
+    owner: root:root
+    permissions: "0644"
+    content: ${jsonencode(grafana_datasource)}
+
+  - path: /opt/clinic-booking/compose.yaml
+    owner: root:root
+    permissions: "0644"
+    content: |
+      services:
+        db:
+          image: postgres:16.16-alpine3.25
+          restart: unless-stopped
+          environment:
+            POSTGRES_DB: clinic_booking
+            POSTGRES_USER: clinic_booking
+            POSTGRES_PASSWORD: "$${POSTGRES_PASSWORD}"
+          volumes:
+            - clinic-db-data:/var/lib/postgresql/data
+          healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U clinic_booking -d clinic_booking"]
+            interval: 5s
+            timeout: 3s
+            retries: 12
+
+        api:
+          image: $${IMAGE_REF}
+          restart: unless-stopped
+          depends_on:
+            db:
+              condition: service_healthy
+          environment:
+            DATABASE_URL: "postgres://clinic_booking:$${POSTGRES_PASSWORD}@db:5432/clinic_booking?sslmode=disable"
+          ports:
+            - "127.0.0.1:8081:8080"
+
+        prometheus:
+          image: prom/prometheus:v3.13.6
+          restart: unless-stopped
+          command:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=7d
+          volumes:
+            - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+            - ./monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+            - prometheus-data:/prometheus
+          ports:
+            # Localhost binding permits SSH-tunnel access without a public NSG rule.
+            - "127.0.0.1:9090:9090"
+          depends_on:
+            api:
+              condition: service_started
+
+        grafana:
+          image: grafana/grafana:13.4.0
+          restart: unless-stopped
+          environment:
+            GF_SECURITY_ADMIN_USER: admin
+            GF_SECURITY_ADMIN_PASSWORD: "$${GRAFANA_ADMIN_PASSWORD}"
+            GF_USERS_ALLOW_SIGN_UP: "false"
+          ports:
+            # SSH-tunnel access only; this port is not exposed on the VM public IP.
+            - "127.0.0.1:3000:3000"
+          volumes:
+            - grafana-data:/var/lib/grafana
+            - ./monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+          depends_on:
+            - prometheus
+
+      volumes:
+        clinic-db-data:
+        prometheus-data:
+        grafana-data:
+
+  - path: /usr/local/sbin/deploy-clinic-booking
+    owner: root:root
+    permissions: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      IMAGE_REF="$1"
+      case "$IMAGE_REF" in
+        "${acr_name}.azurecr.io/clinic-booking:"*) ;;
+        *) echo "image reference is outside the expected ACR repository" >&2; exit 2 ;;
+      esac
+
+      cd /opt/clinic-booking
+      az login --identity --only-show-errors >/dev/null
+      trap 'docker logout "${acr_name}.azurecr.io" >/dev/null 2>&1 || true; az logout >/dev/null 2>&1 || true' EXIT
+      for attempt in $(seq 1 12); do
+        if az acr login --name "${acr_name}" --only-show-errors >/dev/null; then
+          break
+        fi
+        if [ "$attempt" -eq 12 ]; then
+          echo "could not authenticate to ACR with the VM identity" >&2
+          exit 1
+        fi
+        sleep 10
+      done
+      docker pull "$IMAGE_REF"
+
+      if grep -q '^IMAGE_REF=' .env; then
+        sed -i "s|^IMAGE_REF=.*|IMAGE_REF=$IMAGE_REF|" .env
+      else
+        printf 'IMAGE_REF=%s\n' "$IMAGE_REF" >> .env
+      fi
+      chmod 0600 .env
+      docker compose up -d --wait --remove-orphans
+
+runcmd:
+  - mkdir -p /opt/clinic-booking
+  - |
+    if [ ! -f /opt/clinic-booking/.env ]; then
+      DB_PASSWORD=$(openssl rand -hex 32)
+      GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 32)
+      umask 077
+      printf 'POSTGRES_PASSWORD=%s\nGRAFANA_ADMIN_PASSWORD=%s\nIMAGE_REF=bootstrap.invalid/clinic-booking:unset\n' \
+        "$DB_PASSWORD" "$GRAFANA_ADMIN_PASSWORD" > /opt/clinic-booking/.env
+    fi
+    chown root:root /opt/clinic-booking/.env
+    chmod 0600 /opt/clinic-booking/.env
+    nginx -t
+    systemctl enable --now nginx docker
+    systemctl reload nginx
+  # The VM's system identity uses this CLI to get short-lived ACR pull tokens.
+  - |
+    set -eu
+    install -d -m 0755 /etc/apt/keyrings
+    curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg
+    chmod a+r /etc/apt/keyrings/microsoft.gpg
+    AZ_DIST=$(. /etc/os-release && echo "$VERSION_CODENAME")
+    AZ_ARCH=$(dpkg --print-architecture)
+    printf 'Types: deb\nURIs: https://packages.microsoft.com/repos/azure-cli/\nSuites: %s\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/microsoft.gpg\n' \
+      "$AZ_DIST" "$AZ_ARCH" > /etc/apt/sources.list.d/azure-cli.sources
+    apt-get update
+    apt-get install -y azure-cli
