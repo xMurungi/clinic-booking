@@ -112,7 +112,7 @@ write_files:
             - "127.0.0.1:8081:8080"
 
         prometheus:
-          image: prom/prometheus:v3.13.6
+          image: prom/prometheus:v3.13.6-distroless
           restart: unless-stopped
           command:
             - --config.file=/etc/prometheus/prometheus.yml
